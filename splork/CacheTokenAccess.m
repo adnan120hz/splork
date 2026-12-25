@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 //  CacheTokenAccess.m
-//  Splork
+//  Splork - FeatureFlags experimental extension
 
 #import "CacheTokenAccess.h"
 #import "Hotd0gShim.h"
@@ -16,6 +16,7 @@
 #import <unistd.h>
 #import <xpc/xpc.h>
 
+// ===== MobileGestalt paths (tetap dipertahankan) =====
 static NSString *const kMGContainer =
     @"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache";
 static NSString *const kMGCaches =
@@ -25,6 +26,12 @@ static NSString *const kMGPlist =
 static NSString *const kMGAppGroupParent =
     @"/private/var/mobile/Containers/Shared/AppGroup";
 static NSString *const kMGRemoteKey = @"h63QSdBCiT/z0WU6rdQv6Q";
+
+// ===== FeatureFlags paths (baru) =====
+static NSString *const kFFDir =
+    @"/private/var/preferences/FeatureFlags";
+static NSString *const kFFPlist =
+    @"/private/var/preferences/FeatureFlags/Global.plist";
 
 static void MLog(NSMutableArray<NSString *> *lines, NSString *format, ...) NS_FORMAT_FUNCTION(2, 3);
 static void MLog(NSMutableArray<NSString *> *lines, NSString *format, ...) {
@@ -162,19 +169,21 @@ static void MGEnsureRealCaches(NSString *container) {
     }
 }
 
-static BOOL MGEnterCachesSymlink(NSString *container, NSString **backupOut, NSMutableArray<NSString *> *lines) {
-    if (!container.length) return NO;
+// MOD: arah symlink bisa dipilih (MobileGestalt atau FeatureFlags)
+static BOOL MGEnterCachesSymlinkTo(NSString *container, NSString *targetDir,
+                                   NSString **backupOut, NSMutableArray<NSString *> *lines) {
+    if (!container.length || !targetDir.length) return NO;
     NSString *library = [container stringByAppendingPathComponent:@"Library"];
     mkdir(library.fileSystemRepresentation, 0755);
     NSString *caches = [library stringByAppendingPathComponent:@"Caches"];
-    NSString *backup = [caches stringByAppendingString:@".mgpoc_bak"];
+    NSString *backup = [caches stringByAppendingString:@".ffpoc_bak"];
     struct stat st;
     if (lstat(caches.fileSystemRepresentation, &st) == 0 && S_ISLNK(st.st_mode)) {
         unlink(caches.fileSystemRepresentation);
     }
     if (lstat(backup.fileSystemRepresentation, &st) == 0) {
         NSString *old = [library stringByAppendingPathComponent:
-                         [NSString stringWithFormat:@".mgpoc_oldbak_%d_%d", getpid(), (int)(MGNowUs() / 1000) % 1000000]];
+                         [NSString stringWithFormat:@".ffpoc_oldbak_%d_%d", getpid(), (int)(MGNowUs() / 1000) % 1000000]];
         rename(backup.fileSystemRepresentation, old.fileSystemRepresentation);
     }
     if (lstat(caches.fileSystemRepresentation, &st) != 0) {
@@ -187,7 +196,7 @@ static BOOL MGEnterCachesSymlink(NSString *container, NSString **backupOut, NSMu
         MLog(lines, @"legacy caches rename errno=%d", errno);
         return NO;
     }
-    if (symlink(kMGCaches.fileSystemRepresentation, caches.fileSystemRepresentation) != 0) {
+    if (symlink(targetDir.fileSystemRepresentation, caches.fileSystemRepresentation) != 0) {
         MLog(lines, @"legacy caches symlink errno=%d", errno);
         rename(backup.fileSystemRepresentation, caches.fileSystemRepresentation);
         return NO;
@@ -267,7 +276,7 @@ static NSArray<NSString *> *MGUsableAppGroups(void) {
 
 static BOOL MGTestParentWrite(NSMutableArray<NSString *> *lines) {
     NSString *test = [kMGAppGroupParent stringByAppendingPathComponent:
-                      [NSString stringWithFormat:@".mgpoc_perm_%d", getpid()]];
+                      [NSString stringWithFormat:@".ffpoc_perm_%d", getpid()]];
     unlink(test.fileSystemRepresentation);
     errno = 0;
     int result = symlink("/private/tmp", test.fileSystemRepresentation);
@@ -327,12 +336,14 @@ static void *MGQueryThread(void *argument) {
     return NULL;
 }
 
-static int64_t MGRaceTokenForGroup(NSString *group, NSMutableArray<NSString *> *lines,
-                                   NSMutableDictionary<NSString *, id> *info) {
+// MOD: race bisa diarahkan ke target container lain
+static int64_t MGRaceTokenForGroupTarget(NSString *group, NSString *targetContainer,
+                                         NSMutableArray<NSString *> *lines,
+                                         NSMutableDictionary<NSString *, id> *info) {
     NSString *container = MGContainerPath(group);
-    MLog(lines, @"race group=%@ P=%@", group, container ?: @"-");
+    MLog(lines, @"race group=%@ P=%@ target=%@", group, container ?: @"-", targetContainer);
     if (!container.length) return -1;
-    const uint64_t flags = 0xA300000000ULL; // includePath|includeInfo|includeCreator|type3
+    const uint64_t flags = 0xA300000000ULL;
     for (int attempt = 0; attempt < 120; attempt++) {
         if (!container.length) {
             container = MGContainerPath(group);
@@ -341,12 +352,12 @@ static int64_t MGRaceTokenForGroup(NSString *group, NSMutableArray<NSString *> *
         MGEnsureRealCaches(container);
         int delay = attempt * 2 + (int)arc4random_uniform(2);
         NSString *symbolic = [kMGAppGroupParent stringByAppendingPathComponent:
-                              [NSString stringWithFormat:@".mgpoc_sw_%d_%d", getpid(), attempt]];
+                              [NSString stringWithFormat:@".ffpoc_sw_%d_%d", getpid(), attempt]];
         NSString *temporary = [kMGAppGroupParent stringByAppendingPathComponent:
-                               [NSString stringWithFormat:@".mgpoc_tp_%d_%d", getpid(), attempt]];
+                               [NSString stringWithFormat:@".ffpoc_tp_%d_%d", getpid(), attempt]];
         unlink(symbolic.fileSystemRepresentation);
         rmdir(temporary.fileSystemRepresentation);
-        if (symlink(kMGContainer.fileSystemRepresentation, symbolic.fileSystemRepresentation) != 0) {
+        if (symlink(targetContainer.fileSystemRepresentation, symbolic.fileSystemRepresentation) != 0) {
             MLog(lines, @"race attempt%d symlink failed errno=%d", attempt, errno);
             break;
         }
@@ -398,7 +409,7 @@ static int64_t MGRaceTokenForGroup(NSString *group, NSMutableArray<NSString *> *
             NSString *path = paths[index];
             NSString *token = index < tokens.count ? tokens[index] : @"";
             if ([path isEqualToString:container] || [path hasPrefix:prefix]) found = 1;
-            if ([token rangeOfString:@"systemgroup.com.apple.mobilegestaltcache"].location != NSNotFound) {
+            if ([token rangeOfString:targetContainer].location != NSNotFound) {
                 mgToken = token;
             }
         }
@@ -406,9 +417,8 @@ static int64_t MGRaceTokenForGroup(NSString *group, NSMutableArray<NSString *> *
              attempt, delay, duration, count, found, moved, movedError, linked, linkError);
         if (mgToken.length) {
             NSString *tokenPath = MGTokenPath(mgToken);
-            MLog(lines, @"RACE WIN tokenPath=%@ tail=%@", tokenPath,
-                 mgToken.length > 180 ? [mgToken substringFromIndex:mgToken.length - 180] : mgToken);
-            if (![tokenPath hasPrefix:kMGCaches]) {
+            MLog(lines, @"RACE WIN tokenPath=%@", tokenPath);
+            if (![tokenPath hasPrefix:targetContainer]) {
                 MLog(lines, @"race token path mismatch");
                 continue;
             }
@@ -417,7 +427,6 @@ static int64_t MGRaceTokenForGroup(NSString *group, NSMutableArray<NSString *> *
                 info[@"raceWin"] = @YES;
                 info[@"attempts"] = @(attempt + 1);
                 info[@"raceDelay"] = @(delay);
-                info[@"tokenTail"] = mgToken.length > 200 ? [mgToken substringFromIndex:mgToken.length - 200] : mgToken;
                 return handle;
             }
             MLog(lines, @"race consume failed handle=%lld errno=%d", (long long)handle, errno);
@@ -425,7 +434,7 @@ static int64_t MGRaceTokenForGroup(NSString *group, NSMutableArray<NSString *> *
         }
         if (!found || count < 1) {
             NSString *orphan = [kMGAppGroupParent stringByAppendingPathComponent:
-                                [NSString stringWithFormat:@".mgpoc_orphan_%d_%d", getpid(), attempt]];
+                                [NSString stringWithFormat:@".ffpoc_orphan_%d_%d", getpid(), attempt]];
             errno = 0;
             int hidden = rename(container.fileSystemRepresentation, orphan.fileSystemRepresentation);
             MLog(lines, @"race attempt%d verify-miss hide=%d errno=%d", attempt, hidden, errno);
@@ -437,23 +446,23 @@ static int64_t MGRaceTokenForGroup(NSString *group, NSMutableArray<NSString *> *
     return -1;
 }
 
-static int64_t MGLegacyTokenForGroup(NSString *group, NSMutableArray<NSString *> *lines,
-                                     NSMutableDictionary<NSString *, id> *info) {
+static int64_t MGLegacyTokenForGroupTarget(NSString *group, NSString *targetDir,
+                                           NSMutableArray<NSString *> *lines,
+                                           NSMutableDictionary<NSString *, id> *info) {
     NSString *container = MGContainerPath(group);
     if (!container.length) return -1;
     MGEnsureRealCaches(container);
     NSString *backup = nil;
-    if (!MGEnterCachesSymlink(container, &backup, lines)) return -1;
+    if (!MGEnterCachesSymlinkTo(container, targetDir, &backup, lines)) return -1;
     NSArray<NSString *> *tokens = nil;
     NSArray<NSString *> *paths = MGQuery(group, 3, 0x8100000000ULL, &tokens);
     NSString *token = (tokens.count && tokens.firstObject.length) ? tokens.firstObject : nil;
     MGRestoreCachesSymlink(container, backup);
-    MLog(lines, @"legacy query group=%@ count=%lu tok=%d tail=%@", group,
-         (unsigned long)paths.count, token ? 1 : 0,
-         token.length ? (token.length > 180 ? [token substringFromIndex:token.length - 180] : token) : @"-");
+    MLog(lines, @"legacy query group=%@ count=%lu tok=%d", group,
+         (unsigned long)paths.count, token ? 1 : 0);
     if (!token.length) return -1;
     NSString *tokenPath = MGTokenPath(token);
-    if (![tokenPath hasPrefix:kMGCaches]) {
+    if (![tokenPath hasPrefix:targetDir]) {
         MLog(lines, @"legacy token path mismatch: %@", tokenPath);
         return -1;
     }
@@ -463,12 +472,12 @@ static int64_t MGLegacyTokenForGroup(NSString *group, NSMutableArray<NSString *>
         return -1;
     }
     info[@"legacyWin"] = @YES;
-    info[@"tokenTail"] = token.length > 200 ? [token substringFromIndex:token.length - 200] : token;
     return handle;
 }
 
-/// Returns a consumed MobileGestalt Caches scope handle or -1. Caller releases it.
-static int64_t MAAcquireToken(NSMutableArray<NSString *> *lines, NSMutableDictionary<NSString *, id> *info) {
+// MOD: generic acquire ke target apa pun
+static int64_t MAAcquireTokenForTarget(NSString *targetDir, NSMutableArray<NSString *> *lines,
+                                       NSMutableDictionary<NSString *, id> *info) {
     if (!MGLoadAPI()) {
         MLog(lines, @"container manager symbols unavailable");
         return -1;
@@ -479,7 +488,7 @@ static int64_t MAAcquireToken(NSMutableArray<NSString *> *lines, NSMutableDictio
     BOOL needRace = (os.majorVersion > 27) || (os.majorVersion == 27 && os.minorVersion >= 3);
     info[@"os"] = [NSString stringWithFormat:@"%ld.%ld.%ld", (long)os.majorVersion, (long)os.minorVersion, (long)os.patchVersion];
     info[@"mode"] = needRace ? @"race" : @"legacy";
-    MLog(lines, @"unified cache: os=%@ mode=%@ groups=%@", info[@"os"], info[@"mode"],
+    MLog(lines, @"unified cache: os=%@ mode=%@ target=%@ groups=%@", info[@"os"], info[@"mode"], targetDir,
          groups.count ? [groups componentsJoinedByString:@","] : @"-");
     if (!groups.count) {
         MLog(lines, @"no usable signed App Group (sign with an App Group entitlement)");
@@ -504,25 +513,30 @@ static int64_t MAAcquireToken(NSMutableArray<NSString *> *lines, NSMutableDictio
     int64_t handle = -1;
     if (needRace && canRace) {
         for (NSString *candidate in groups) {
-            handle = MGRaceTokenForGroup(candidate, lines, info);
+            handle = MGRaceTokenForGroupTarget(candidate, targetDir, lines, info);
             if (handle >= 0) break;
         }
     }
     if (handle < 0) {
         if (needRace) MLog(lines, @"race did not produce token; trying legacy symlink route");
         for (NSString *candidate in groups) {
-            handle = MGLegacyTokenForGroup(candidate, lines, info);
+            handle = MGLegacyTokenForGroupTarget(candidate, targetDir, lines, info);
             if (handle >= 0) break;
         }
     }
     if (handle < 0) {
-        MLog(lines, @"MobileGestalt token acquisition failed");
+        MLog(lines, @"token acquisition failed for %@", targetDir);
         return -1;
     }
-    BOOL writable = access(kMGCaches.fileSystemRepresentation, W_OK) == 0;
+    BOOL writable = access(targetDir.fileSystemRepresentation, W_OK) == 0;
     info[@"cachesWritable"] = @(writable);
-    MLog(lines, @"granted handle=%lld cachesWritable=%d", (long long)handle, writable);
+    MLog(lines, @"granted handle=%lld writable=%d", (long long)handle, writable);
     return handle;
+}
+
+// Wrapper lama tetap ke MobileGestalt Caches
+static int64_t MAAcquireToken(NSMutableArray<NSString *> *lines, NSMutableDictionary<NSString *, id> *info) {
+    return MAAcquireTokenForTarget(kMGCaches, lines, info);
 }
 
 static void MGRelease(int64_t handle) {
@@ -568,11 +582,18 @@ static NSString *MGBackupPath(void) {
     return [documents stringByAppendingPathComponent:@"MGPoC-original.plist"];
 }
 
+static NSString *MGBackupPathFF(void) {
+    NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    return [documents stringByAppendingPathComponent:@"FFPoC-original.plist"];
+}
+
 static NSDictionary *MGFinish(NSMutableArray<NSString *> *lines, NSMutableDictionary<NSString *, id> *info, BOOL ok) {
     info[@"lines"] = [lines copy];
     info[@"ok"] = @(ok);
     return [info copy];
 }
+
+// ================== MobileGestalt functions (tetap) ==================
 
 NSDictionary *hd_cache_read_info(void) {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
@@ -745,4 +766,116 @@ NSDictionary *hd_cache_restore_backup(void) {
     MLog(lines, @"restore readback verified=%d", verified);
     MGRelease(handle);
     return MGFinish(lines, info, verified);
+}
+
+// ================== FeatureFlags experimental functions ==================
+
+NSDictionary *hd_featureflags_probe_readonly(void) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSMutableDictionary<NSString *, id> *info = [NSMutableDictionary dictionary];
+
+    int64_t handle = MAAcquireTokenForTarget(kFFDir, lines, info);
+    if (handle < 0) return MGFinish(lines, info, NO);
+
+    struct stat st;
+    errno = 0;
+    int stDir = stat(kFFDir.fileSystemRepresentation, &st);
+    info[@"dirExists"] = @(stDir == 0);
+    info[@"dirErrno"] = @(stDir == 0 ? 0 : errno);
+
+    errno = 0;
+    int accDir = access(kFFDir.fileSystemRepresentation, R_OK);
+    info[@"dirReadable"] = @(accDir == 0);
+
+    errno = 0;
+    int stPlist = stat(kFFPlist.fileSystemRepresentation, &st);
+    info[@"plistExists"] = @(stPlist == 0);
+    info[@"plistSize"] = @(stPlist == 0 ? (long long)st.st_size : -1);
+    info[@"plistErrno"] = @(stPlist == 0 ? 0 : errno);
+
+    errno = 0;
+    int accPlist = access(kFFPlist.fileSystemRepresentation, R_OK);
+    info[@"plistReadable"] = @(accPlist == 0);
+    info[@"plistAccessErrno"] = @(accPlist == 0 ? 0 : errno);
+
+    MLog(lines, @"FF probe dirExists=%d dirReadable=%d plistExists=%d plistReadable=%d plistSize=%lld",
+         [info[@"dirExists"] boolValue],
+         [info[@"dirReadable"] boolValue],
+         [info[@"plistExists"] boolValue],
+         [info[@"plistReadable"] boolValue],
+         [info[@"plistSize"] longLongValue]);
+
+    NSData *data = [NSData dataWithContentsOfFile:kFFPlist];
+    info[@"readBytes"] = @(data.length ?: 0);
+    if (data.length) {
+        NSError *error = nil;
+        id plist = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:&error];
+        if ([plist isKindOfClass:NSDictionary.class]) {
+            info[@"plistRootKeys"] = [(NSDictionary *)plist allKeys];
+            MLog(lines, @"FF plist parsed rootKeys=%lu", (unsigned long)[(NSDictionary *)plist count]);
+        } else {
+            MLog(lines, @"FF plist parse failed: %@", error.localizedDescription ?: @"not dictionary");
+        }
+    }
+
+    MGRelease(handle);
+    BOOL ok = [info[@"dirExists"] boolValue] || [info[@"plistExists"] boolValue];
+    return MGFinish(lines, info, ok);
+}
+
+NSDictionary *hd_featureflags_write_and_revert(NSString *jsonText) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSMutableDictionary<NSString *, id> *info = [NSMutableDictionary dictionary];
+    if (![jsonText isKindOfClass:NSString.class] || !jsonText.length) {
+        MLog(lines, @"FF json text empty");
+        return MGFinish(lines, info, NO);
+    }
+
+    int64_t handle = MAAcquireTokenForTarget(kFFDir, lines, info);
+    if (handle < 0) return MGFinish(lines, info, NO);
+
+    NSData *original = [NSData dataWithContentsOfFile:kFFPlist];
+    if (!original.length) {
+        MLog(lines, @"FF cannot read Global.plist");
+        MGRelease(handle);
+        return MGFinish(lines, info, NO);
+    }
+
+    NSString *backupPath = MGBackupPathFF();
+    if (![NSFileManager.defaultManager fileExistsAtPath:backupPath]) {
+        BOOL saved = [original writeToFile:backupPath options:NSDataWritingAtomic error:nil];
+        MLog(lines, @"FF backup original (%lu bytes) -> %@ ok=%d",
+             (unsigned long)original.length, backupPath, saved);
+    }
+
+    // Tulis file uji di direktori FeatureFlags, bukan menimpa Global.plist
+    NSString *testFile = [kFFDir stringByAppendingPathComponent:
+                          [NSString stringWithFormat:@".ffpoc_write_%d.txt", getpid()]];
+    NSData *testData = [jsonText dataUsingEncoding:NSUTF8StringEncoding];
+    errno = 0;
+    int fd = open(testFile.fileSystemRepresentation, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    int openError = errno;
+    MLog(lines, @"FF test write open fd=%d errno=%d", fd, openError);
+    BOOL wrote = NO;
+    if (fd >= 0) {
+        wrote = MGPWriteAll(fd, testData.bytes, testData.length);
+        if (wrote) fsync(fd);
+        close(fd);
+    }
+    BOOL verified = NO;
+    if (wrote) {
+        NSData *readback = [NSData dataWithContentsOfFile:testFile];
+        verified = [readback isEqualToData:testData];
+    }
+    info[@"writeTestOK"] = @(wrote && verified);
+    MLog(lines, @"FF writeTest wrote=%d verified=%d", wrote, verified);
+
+    // Hapus file uji (write-and-revert)
+    errno = 0;
+    int removed = unlink(testFile.fileSystemRepresentation);
+    info[@"cleanupOK"] = @(removed == 0 || errno == ENOENT);
+    MLog(lines, @"FF cleanup unlink=%d errno=%d", removed, errno);
+
+    MGRelease(handle);
+    return MGFinish(lines, info, wrote && verified);
 }
