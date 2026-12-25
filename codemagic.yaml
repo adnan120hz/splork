@@ -1,0 +1,57 @@
+workflows:
+  ios-unsigned:
+    name: Build Splork Unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+
+    environment:
+      xcode: latest
+      vars:
+        SCHEME: "splork"
+        PROJECT: "splork.xcodeproj"
+        APP_NAME: "Splork"
+
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: "main"
+          include: true
+          source: true
+
+    scripts:
+      - name: Select Xcode
+        script: |
+          xcodebuild -version
+
+      - name: Build unsigned
+        script: |
+          set -euo pipefail
+          xcodebuild -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            -derivedDataPath /tmp/splork-build \
+            build
+
+      - name: Package IPA
+        script: |
+          set -euo pipefail
+          APP_PATH="/tmp/splork-build/Build/Products/Release-iphoneos/${APP_NAME}.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "App not found at $APP_PATH"
+            exit 1
+          fi
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r "${APP_NAME}.ipa" Payload
+          ls -la "${APP_NAME}.ipa"
+
+    artifacts:
+      - "${APP_NAME}.ipa"
+      - /tmp/splork-build/Build/Products/Release-iphoneos/*.app
